@@ -213,44 +213,67 @@ async def messages_endpoint(request: Request):
             req_id = f"msg_{int(time.time()*1000)}"
             try:
                 response = litellm.completion(stream=True, **kwargs)
-                message_started = False
-                text_idx = 0
+                started = False
+                finished = False
+                active_blocks = {}  # index -> "text" | "tool_use"
+                tool_names = {}     # index -> name
+                tool_ids = {}       # index -> id
+                seen_text_blocks = set()
+
                 for chunk in response:
-                    if not message_started and chunk.choices:
-                        msg_data = {
-                            "type": "message_start",
-                            "message": {
-                                "id": req_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [],
-                                "model": model_name,
-                                "stop_reason": None,
-                                "stop_sequence": None,
-                                "usage": {"input_tokens": getattr(chunk, "usage", None) and chunk.usage.prompt_tokens or 0, "output_tokens": 0},
-                            },
-                        }
-                        yield f"event: message_start\ndata: {json.dumps(msg_data)}\n\n"
+                    delta = chunk.choices[0].delta if chunk.choices else None
+                    if delta is None:
+                        continue
 
-                        cb_data = {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
-                        yield f"event: content_block_start\ndata: {json.dumps(cb_data)}\n\n"
-                        message_started = True
+                    if not started:
+                        yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': req_id, 'type': 'message', 'role': 'assistant', 'content': [], 'model': model_name, 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': getattr(chunk, 'usage', None) and chunk.usage.prompt_tokens or 0, 'output_tokens': 0}}})}\n\n"
+                        started = True
 
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        text = chunk.choices[0].delta.content
-                        delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
-                        yield f"event: content_block_delta\ndata: {json.dumps(delta)}\n\n"
+                    if delta.content:
+                        idx = 0
+                        if idx not in seen_text_blocks:
+                            seen_text_blocks.add(idx)
+                            active_blocks[idx] = "text"
+                            yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                        yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'text_delta', 'text': delta.content}})}\n\n"
 
-                if message_started:
-                    cb_end = {"type": "content_block_stop", "index": 0}
-                    yield f"event: content_block_stop\ndata: {json.dumps(cb_end)}\n\n"
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            tc_idx = tc.index + (1 if 0 in seen_text_blocks else 0)
+                            tid = tc.id or ""
+                            tname = tc.function.name if tc.function and tc.function.name else ""
 
-                    msg_end = {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                               "usage": {"output_tokens": 0}}
-                    yield f"event: message_delta\ndata: {json.dumps(msg_end)}\n\n"
+                            if tc_idx not in active_blocks:
+                                active_blocks[tc_idx] = "tool_use"
+                                tool_ids[tc_idx] = tid
+                                tool_names[tc_idx] = tname
+                                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': tc_idx, 'content_block': {'type': 'tool_use', 'id': tid, 'name': tname, 'input': {}}})}\n\n"
 
-                    ms = {"type": "message_stop"}
-                    yield f"event: message_stop\ndata: {json.dumps(ms)}\n\n"
+                            if tc.function and tc.function.arguments:
+                                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': tc_idx, 'delta': {'type': 'input_json_delta', 'partial_json': tc.function.arguments}})}\n\n"
+
+                    if chunk.choices[0].finish_reason and not finished:
+                        finished = True
+                        fr = chunk.choices[0].finish_reason
+                        stop_reason = "end_turn"
+                        if fr in ("length", "max_tokens"):
+                            stop_reason = "max_tokens"
+                        elif fr == "tool_calls":
+                            stop_reason = "tool_use"
+
+                        for idx in sorted(active_blocks.keys()):
+                            yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n"
+                        active_blocks.clear()
+
+                        yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': {'output_tokens': 0}})}\n\n"
+                        yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
+
+                if started and active_blocks:
+                    for idx in sorted(active_blocks.keys()):
+                        yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n"
+                    yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 0}})}\n\n"
+                    yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
+
             except Exception as e:
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 yield f"event: error\ndata: {json.dumps(err)}\n\n"
