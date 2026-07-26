@@ -116,6 +116,55 @@ function cc-minimax { $env:ANTHROPIC_BASE_URL="http://localhost:38765"; $env:ANT
 
 Then just: `cc-kimi`
 
+## Using with the Claude Code desktop app (Not tested yet)
+
+The [Claude Code desktop app](https://docs.anthropic.com/en/docs/desktop) can also use the bridge, but since it's a GUI app, it needs system-wide environment variables:
+
+**Enable bridge mode:**
+```powershell
+# Windows
+[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", "http://localhost:38765", "User")
+[Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", "dummy", "User")
+```
+
+```bash
+# macOS / Linux — add to ~/.zshrc, then launch the app from terminal
+launchctl setenv ANTHROPIC_BASE_URL http://localhost:38765
+launchctl setenv ANTHROPIC_API_KEY dummy
+```
+
+**Switch back to normal Anthropic API:**
+```powershell
+# Windows
+[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", $null, "User")
+[Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", $null, "User")
+```
+
+```bash
+# macOS / Linux
+launchctl unsetenv ANTHROPIC_BASE_URL
+launchctl unsetenv ANTHROPIC_API_KEY
+```
+
+Restart the desktop app after changing env vars. The bridge's API key (`dummy`) is just a placeholder — your real key lives in `OPENCODE_GO_API_KEY` on the bridge side.
+
+## Using with VS Code extension
+
+Same as the desktop app — the VS Code extension also reads system environment variables. Set them with the commands above, then restart VS Code.
+
+## Model selection guide
+
+Not all models are equally good at everything. Choose based on your task:
+
+| Task type | Recommended model | Why |
+|-----------|-------------------|-----|
+| Complex code changes (multi-file, tool-heavy) | `deepseek-v4-pro` | Best tool use and reasoning |
+| General coding & Q&A | `glm-5`, `kimi-k2.5` | Good all-rounders |
+| High volume / simple tasks | `minimax-m2.5` | ~100k requests/month, fast |
+| Best quality | `deepseek-v4-pro`, `minimax-m3` | Strongest models |
+
+**Tip:** If a model seems stuck or gives duplicate responses, switch to `deepseek-v4-pro` — it handles tool calls most reliably.
+
 ## How the bridge works
 
 The bridge is a FastAPI server on port 38765 that:
